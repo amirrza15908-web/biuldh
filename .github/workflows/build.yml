@@ -1,50 +1,139 @@
-name: ApkBuild
+name: Build APK from ZIP
 
 on:
   push:
+    paths: ['projects/*.zip']
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Extract zip
-        run: |
-          ZIP=$(find . -maxdepth 2 -name "*.zip" -not -path "./.git/*" | head -n1)
-          if [ -z "$ZIP" ]; then
-            echo "هیچ فایل zip پیدا نشد"
-            exit 1
-          fi
-          echo "Found: $ZIP"
-          mkdir -p _src
-          unzip -q -o "$ZIP" -d _src
-          SETTINGS=$(find _src -name "settings.gradle*" | head -n1)
-          if [ -z "$SETTINGS" ]; then
-            echo "فایل settings.gradle داخل zip نیست"
-            exit 1
-          fi
-          echo "PROJECT_DIR=$(dirname "$SETTINGS")" >> $GITHUB_ENV
-
-      - name: Setup Java
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '17'
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: 8.9
+          gradle-version: '8.7'
+
+      - name: Unzip project
+        run: |
+          set -e
+          ZIP=$(ls -t projects/*.zip | head -1)
+          echo "Using $ZIP"
+          rm -rf work build; mkdir work
+          unzip -q "$ZIP" -d work
+          PJ=$(find work -name project.json | head -1)
+          [ -n "$PJ" ] || { echo "project.json not found in zip"; exit 1; }
+          DIR=$(dirname "$PJ")
+          echo "DIR=$DIR" >> $GITHUB_ENV
+          echo "NAME=$(jq -r '.name|@html' "$PJ")" >> $GITHUB_ENV
+          PKG=$(jq -r '.pkg' "$PJ")
+          echo "$PKG" | grep -Eq '^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$' || { echo "Invalid package name: $PKG"; exit 1; }
+          echo "PKG=$PKG" >> $GITHUB_ENV
+
+      - name: Create Android template
+        run: |
+          set -e
+          B=build; J=$B/app/src/main/java/com/blocks/app
+          mkdir -p $J $B/app/src/main/assets $B/app/src/main/res/values
+          cat > $B/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "App"
+          include ':app'
+          EOF
+          echo "plugins { id 'com.android.application' version '8.3.2' apply false }" > $B/build.gradle
+          cat > $B/app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.blocks.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId project.property('APP_ID')
+                  minSdk 21
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+          cat > $B/app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.VIBRATE"/>
+              <application android:label="@string/app_name" android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > $J/MainActivity.java <<'EOF'
+          package com.blocks.app;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.*;
+          import android.webkit.*;
+          import android.widget.Toast;
+          public class MainActivity extends Activity {
+              WebView w;
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  w = new WebView(this);
+                  setContentView(w);
+                  WebSettings s = w.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  w.setWebViewClient(new WebViewClient());
+                  w.addJavascriptInterface(new Bridge(), "A");
+                  w.loadUrl("file:///android_asset/index.html");
+              }
+              class Bridge {
+                  @JavascriptInterface public void toast(String t) {
+                      runOnUiThread(() -> Toast.makeText(MainActivity.this, t, Toast.LENGTH_SHORT).show());
+                  }
+                  @JavascriptInterface public void url(String u) {
+                      Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(u));
+                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      startActivity(i);
+                  }
+                  @JavascriptInterface public void vib(int ms) {
+                      ((Vibrator) getSystemService(VIBRATOR_SERVICE)).vibrate(ms);
+                  }
+              }
+          }
+          EOF
+
+      - name: Insert project into template
+        run: |
+          set -e
+          cp -r "$DIR/www/." build/app/src/main/assets/
+          echo "APP_ID=$PKG" > build/gradle.properties
+          printf '<resources><string name="app_name">%s</string></resources>' "$NAME" > build/app/src/main/res/values/strings.xml
 
       - name: Build APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle assembleDebug --stacktrace
+        run: gradle -p build assembleDebug --no-daemon
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: ApkBuild-debug-apk
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          name: app-apk
+          path: build/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "build-${{ github.run_number }}" build/app/build/outputs/apk/debug/app-debug.apk --title "APK #${{ github.run_number }}" --latest
